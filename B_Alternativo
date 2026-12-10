@@ -1,3 +1,35 @@
+"""Parte B do desafio: reconstrução retrospectiva das concentrações horárias.
+
+Uso: python regressao_poluentes.py "poluentes_horário.csv"
+Dependências: pandas, numpy, scikit-learn e matplotlib.
+"""
+import argparse
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import mean_squared_error, r2_score
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+
+POLUENTES = ["o3", "no", "no2", "mp25", "mp10", "co"]
+
+
+def preditores(dados, alvo):
+    """Usa somente os outros cinco poluentes e o calendário neste horário."""
+    X = dados[POLUENTES].drop(columns=alvo).copy()
+    for nome, valor, periodo in [
+        ("hora", dados.index.hour, 24),
+        ("dia_semana", dados.index.dayofweek, 7),
+    ]:
+        angulo = 2 * np.pi * valor / periodo
+        X[nome + "_sen"] = np.sin(angulo)
+        X[nome + "_cos"] = np.cos(angulo)
+    return X
+
 
 def padroes_de_falha(treino, alvo):
     """Extrai blocos reais, inclusive quais sensores falharam juntos."""
@@ -126,3 +158,8 @@ def reconstruir(arquivo, pasta):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("arquivo", type=Path, nargs="?", default=Path("poluentes_horário.csv"))
+    parser.add_argument("--saida", type=Path, default=Path("resultados"))
+    args = parser.parse_args()
+    reconstruir(args.arquivo, args.saida)
+
