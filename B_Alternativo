@@ -1,0 +1,128 @@
+
+def padroes_de_falha(treino, alvo):
+    """Extrai blocos reais, inclusive quais sensores falharam juntos."""
+    ausentes = treino[POLUENTES].isna()
+    falta_alvo = ausentes[alvo]
+    grupos = falta_alvo.ne(falta_alvo.shift()).cumsum()
+    outros = ausentes.drop(columns=alvo)
+    blocos = [bloco.to_numpy() for _, bloco in outros[falta_alvo].groupby(grupos[falta_alvo])]
+    return blocos or [np.zeros((1, len(POLUENTES) - 1), dtype=bool)]
+
+
+def exemplos_com_lacunas(dados, alvo, padroes, semente):
+    """Esconde medições conhecidas em blocos para aprender e avaliar a reconstrução."""
+    rng = np.random.default_rng(semente)
+    X = preditores(dados, alvo)
+    y = dados[alvo]
+    outros = [col for col in POLUENTES if col != alvo]
+    sensores = X[outros].to_numpy(copy=True)
+    vizinhos = np.full(len(dados), np.nan)
+
+    # Para cada bloco, a referência do alvo vem só das medições FORA dele.
+    # Cada bloco simula uma falha independente. O histórico anterior e
+    # posterior está disponível porque a tarefa é reconstrução retrospectiva.
+    observados = np.flatnonzero(y.notna())
+    horas = (dados.index - dados.index[0]).total_seconds().to_numpy() / 3600
+    inicio = 0
+    while inicio < len(dados):
+        padrao = padroes[rng.integers(len(padroes))]
+        fim = min(inicio + len(padrao), len(dados))
+        trecho = slice(inicio, fim)
+        sensores[trecho] = np.where(padrao[:fim - inicio], np.nan, sensores[trecho])
+        antes = observados.searchsorted(inicio)
+        depois = observados.searchsorted(fim)
+        ancoras = []
+        if antes > 0:
+            ancoras.append(observados[antes - 1])
+        if depois < len(observados):
+            ancoras.append(observados[depois])
+        if ancoras:
+            vizinhos[trecho] = np.interp(horas[trecho], horas[ancoras], y.iloc[ancoras])
+        inicio = fim
+
+    X[outros] = sensores
+    X["estimativa_vizinhos"] = vizinhos
+    return X.loc[y.notna()], y.dropna()
+
+
+def novo_modelo():
+    return Pipeline([
+        # NO e NO2 podem faltar sempre juntos. Uma entrada que nunca foi
+        # observada nos exemplos fica constante e recebe coeficiente zero.
+        ("imputacao", SimpleImputer(strategy="median", keep_empty_features=True)),
+        ("padronizacao", StandardScaler()),
+        ("regressao", LinearRegression()),
+    ])
+
+
+def reconstruir(arquivo, pasta):
+    original = pd.read_csv(arquivo)
+    datas = pd.to_datetime(original["data"], errors="raise")
+    if datas.isna().any() or datas.duplicated().any():
+        raise ValueError("Cada linha precisa ter data e hora válidas e únicas.")
+    dados = original[POLUENTES].apply(pd.to_numeric, errors="raise").astype(float)
+    dados.index = datas
+    dados = dados.sort_index()
+    preenchido = dados.copy()
+    corte = int(0.80 * len(dados))
+    treino, validacao = dados.iloc[:corte], dados.iloc[corte:]
+    print("Resumo das concentrações observadas (µg/m³):")
+    print(dados.describe().T.round(2))
+    print("Lacunas por poluente:")
+    print(dados.isna().sum())
+    print(f"Treino até {treino.index.max()} | Validação a partir de {validacao.index.min()}")
+
+    resultados = []
+    fig, eixos = plt.subplots(2, 3, figsize=(12, 8), constrained_layout=True)
+    for alvo, eixo in zip(POLUENTES, eixos.flat):
+        # O tamanho dos blocos simulados e as falhas simultâneas vêm do treino.
+        padroes = padroes_de_falha(treino, alvo)
+        X_treino, y_treino = exemplos_com_lacunas(treino, alvo, padroes, 42)
+        X_val, y_val = exemplos_com_lacunas(validacao, alvo, padroes, 43)
+        modelo = novo_modelo()
+        modelo.fit(X_treino, y_treino)
+        previsto = modelo.predict(X_val).clip(min=0)
+
+        # MAPE é indefinido quando a concentração observada é zero.
+        positivos = y_val.ne(0)
+        mape = ((y_val[positivos] - previsto[positivos]).abs() / y_val[positivos].abs()).mean() * 100
+        resultados.append({
+            "poluente": alvo, "lacunas_preenchidas": int(dados[alvo].isna().sum()),
+            "n_treino": len(y_treino), "n_validacao": len(y_val),
+            "R2": r2_score(y_val, previsto),
+            "RMSE_ug_m3": np.sqrt(mean_squared_error(y_val, previsto)),
+            "MAPE_pct": mape, "n_validacao_MAPE": int(positivos.sum()),
+        })
+        eixo.scatter(y_val, previsto, alpha=0.45, s=12)
+        limite = max(y_val.max(), previsto.max())
+        eixo.plot([0, limite], [0, limite], "--", color="firebrick")
+        eixo.set(title=alvo.upper(), xlabel="Medido (µg/m³)", ylabel="Estimado (µg/m³)", aspect="equal")
+
+        # Após medir o desempenho, reajusta com toda a série disponível.
+        # Cada modelo lê a base original, inclusive quando dois sensores falham juntos.
+        faltantes = dados[alvo].isna()
+        if faltantes.any():
+            X_total, y_total = exemplos_com_lacunas(dados, alvo, padroes_de_falha(dados, alvo), 42)
+            modelo.fit(X_total, y_total)
+            X_real = preditores(dados, alvo)
+            X_real["estimativa_vizinhos"] = dados[alvo].interpolate(method="time", limit_direction="both")
+            preenchido.loc[faltantes, alvo] = modelo.predict(X_real.loc[faltantes]).clip(min=0)
+
+    # Mantém as datas e a ordem das linhas do CSV de entrada.
+    saida = original.copy()
+    saida[POLUENTES] = preenchido.loc[datas, POLUENTES].to_numpy()
+    if not np.isfinite(preenchido.to_numpy()).all():
+        raise ValueError("Há estimativas ausentes ou não finitas.")
+    pd.testing.assert_frame_equal(preenchido.where(dados.notna()), dados)
+    pasta.mkdir(parents=True, exist_ok=True)
+    saida.to_csv(pasta / "poluentes_horario_preenchido.csv", index=False)
+    metricas = pd.DataFrame(resultados)
+    metricas.to_csv(pasta / "metricas_validacao.csv", index=False)
+    fig.suptitle("Reconstrução de lacunas simuladas no período de validação")
+    fig.savefig(pasta / "validacao_poluentes.png", dpi=150)
+    plt.close(fig)
+    print(metricas.round(3).to_string(index=False))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
